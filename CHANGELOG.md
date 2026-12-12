@@ -2,6 +2,15 @@
 
 All notable changes to Storely are documented here.
 
+## Unreleased
+
+### Fixed
+
+- **A record was trusted over the storage itself, so an upload could be discarded and a drain could empty a space onto nothing.** `store()` deduplicated on SHA-256 and size by looking at the database alone: if the object behind that record had been deleted out of band (provider console, bucket lifecycle rule, a move that died between deleting the object and deleting its row), the new upload was thrown away and the caller was handed a file nothing could open. `copyTo()` had the same shape, and there it was worse: a recorded copy whose object was gone made a drain skip the copy, delete the source, and leave the file with no bytes anywhere. Both now confirm the copy exists before trusting it - `store()` re-stores the bytes and drops the dead rows, `copyTo()` copies again and repoints the row. A copy on an unreachable space is neither trusted nor deleted, because a network error is not proof that the bytes are gone.
+- **An empty read in the middle of an upload was treated as the end of the file.** A socket with nothing buffered yet answers `fread()` with an empty string while the upload is still running, and the spool stopped there: the file was stored truncated, under the hash of the truncated bytes, so nothing downstream could notice. The spool now retries an empty read and, if the stream stops producing data altogether, refuses the upload instead of storing what it has.
+
+`tests/Feature/StaleIndexTest.php` covers all of it: a deduplicated record whose copy is gone, an unconfirmable copy that must be left alone, a copy repaired on the second attempt, a move onto a target whose copy had vanished, a stream that stalls mid-upload, and a stream that dies.
+
 ## v0.7.0 - 2026-12-04
 
 ### Changed (breaking) - renamed from Makhzan

@@ -24,7 +24,7 @@ A growing site rarely has one disk. It has a free R2 bucket, a B2 bucket for ove
 - **Capacity warnings** — an event the moment a space crosses the warning line (default 80%).
 - **Routing rules** — steer files to a space by category and size, with per-rule mirrors; anything unmatched follows the plain fill order.
 - **Mirroring, drains & replication** — mirror every write to a second space, empty a space into another in the background with a progress record, or bulk-copy a space onto another with `php artisan storely:replicate`.
-- **Content addressing** — identical bytes are stored once (SHA-256 + size), copies are verified by hash.
+- **Content addressing** — identical bytes are stored once (SHA-256 + size), copies are verified by hash. The database is an index, not the storage: before a deduplicated upload or a copy is trusted, the object is confirmed to exist, so a copy deleted out of band is re-stored instead of being reported as done.
 - **Temporary URLs** — short-lived signed URLs from S3-family spaces, with graceful fallback across a file's copies.
 - **Integrity & lifecycle** — `storely:verify` confirms every recorded copy still exists; delete/restore keeps files recoverable, `storely:prune` clears old soft deletes, `storely:gc` drops rows pointing at storage that no longer exists.
 

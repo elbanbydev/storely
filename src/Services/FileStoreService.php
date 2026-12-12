@@ -29,6 +29,12 @@ use Throwable;
  */
 class FileStoreService
 {
+    /**
+     * How many empty reads in a row before a stream is called dead. A blocking
+     * file or HTTP body never returns one before its end; a socket can.
+     */
+    private const EMPTY_READ_LIMIT = 1000;
+
     public function __construct(
         private readonly DriverFactory $drivers,
         private readonly SpaceResolver $resolver,
@@ -51,12 +57,22 @@ class FileStoreService
 
         try {
             if ($existing = $this->findLive($sha, $size)) {
-                $location = $existing->locations()->orderBy('id')->first();
-                if ($location !== null) {
-                    FileStored::dispatch($existing, $location, true);
+                $copies = $this->inspectCopies($existing);
+
+                if ($copies['live'] instanceof StorelyFileLocation) {
+                    FileStored::dispatch($existing, $copies['live'], true);
+
+                    return $existing;
                 }
 
-                return $existing;
+                // The index says these bytes are here and no space actually has
+                // them: a copy deleted out of band, a crashed move, a bucket
+                // lifecycle rule. Handing the record back would tell the caller
+                // their upload is stored when it is not, so the dead rows go and
+                // the bytes are stored again below.
+                foreach ($copies['missing'] as $dead) {
+                    $dead->forceDelete();
+                }
             }
 
             $candidates = $this->resolver->candidates($size, $category);
@@ -135,7 +151,12 @@ class FileStoreService
     public function copyTo(StorelyFile $file, StorelySpace $target, LocationRole $role = LocationRole::Mirror): StorelyFileLocation
     {
         if ($existing = StorelyFileLocation::query()->where('storely_file_id', $file->id)->where('storely_space_id', $target->id)->first()) {
-            return $existing;
+            // Idempotent only when the copy is really there. A row whose object
+            // was deleted out of band must not be reported as done: a drain would
+            // skip the copy, delete the source, and leave nothing behind.
+            if ($this->confirmedAt($existing, $target)) {
+                return $existing;
+            }
         }
         if (! $target->status->acceptsWrites()) {
             throw new StorelyException('The target space does not accept writes.');
@@ -158,7 +179,18 @@ class FileStoreService
             return DB::transaction(function () use ($file, $target, $locator, $role): StorelyFileLocation {
                 $dup = StorelyFileLocation::query()->where('storely_file_id', $file->id)->where('storely_space_id', $target->id)->lockForUpdate()->first();
 
-                return $dup ?? $this->addLocation($file, $target, $locator, $role);
+                if ($dup === null) {
+                    return $this->addLocation($file, $target, $locator, $role);
+                }
+
+                // A row that was already here (a stale one being repaired, or one
+                // a concurrent copy created while this upload ran) keeps its place
+                // and takes the locator that was just verified.
+                if ($dup->locator !== $locator) {
+                    $dup->forceFill(['locator' => $locator, 'verified_at' => now()])->save();
+                }
+
+                return $dup;
             });
         } catch (Throwable $e) {
             $this->quietDelete($driver, $locator);
@@ -341,6 +373,62 @@ class FileStoreService
         return $file && $file->locations()->exists() ? $file : null;
     }
 
+    /**
+     * Look at every copy a file claims to have: the first one whose object is
+     * really there, and the ones whose object is confirmed gone.
+     *
+     * A copy on an unreachable space is neither: the driver threw, so the answer
+     * is unknown and it is left alone rather than deleted or trusted.
+     *
+     * @return array{live: StorelyFileLocation|null, missing: list<StorelyFileLocation>}
+     */
+    private function inspectCopies(StorelyFile $file): array
+    {
+        $locations = $file->locations()->with('space')->get()
+            ->sortBy(fn (StorelyFileLocation $l) => $l->role === LocationRole::Primary ? 0 : 1);
+
+        $live = null;
+        $missing = [];
+
+        foreach ($locations as $location) {
+            /** @var StorelyFileLocation $location */
+            $space = $location->space;
+
+            if (! $space instanceof StorelySpace) {
+                $missing[] = $location;
+
+                continue;
+            }
+
+            try {
+                $there = $this->drivers->make($space)->exists($location->locator);
+            } catch (Throwable) {
+                continue;
+            }
+
+            if ($there) {
+                $live ??= $location;
+            } else {
+                $missing[] = $location;
+            }
+        }
+
+        return ['live' => $live, 'missing' => $missing];
+    }
+
+    /**
+     * Whether the recorded copy on this space can be opened. An unreachable
+     * space answers no, so the caller copies again instead of assuming.
+     */
+    private function confirmedAt(StorelyFileLocation $location, StorelySpace $space): bool
+    {
+        try {
+            return $this->drivers->make($space)->exists($location->locator);
+        } catch (Throwable) {
+            return false;
+        }
+    }
+
     private function addLocation(StorelyFile $file, StorelySpace $space, string $locator, LocationRole $role): StorelyFileLocation
     {
         // The unique (file, space) row may exist soft-deleted from an earlier move: reuse it.
@@ -398,11 +486,28 @@ class FileStoreService
         $ctx = hash_init('sha256');
         $size = 0;
         $max = (int) config('storely.max_upload_bytes');
+        $stalls = 0;
         while (! feof($stream)) {
             $chunk = fread($stream, 1024 * 1024);
-            if ($chunk === false || $chunk === '') {
+            if ($chunk === false) {
                 break;
             }
+            if ($chunk === '') {
+                // An empty read before end-of-file is not the end of the upload:
+                // a socket that has nothing buffered yet answers like this, and
+                // stopping here stores a truncated file under the hash of the
+                // truncated bytes, which nothing downstream can notice.
+                if (++$stalls > self::EMPTY_READ_LIMIT) {
+                    fclose($out);
+                    @unlink($path);
+
+                    throw new StorelyException('The upload stream stopped sending data before it ended.');
+                }
+                usleep(1_000);
+
+                continue;
+            }
+            $stalls = 0;
             $size += strlen($chunk);
             if ($size > $max) {
                 fclose($out);
