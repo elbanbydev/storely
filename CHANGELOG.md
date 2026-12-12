@@ -2,7 +2,7 @@
 
 All notable changes to Storely are documented here.
 
-## Unreleased
+## v0.7.1 - 2026-12-12
 
 ### Fixed
 
